@@ -200,12 +200,6 @@ _This software is provided "as is", without warranty of any kind, express or imp
 
 If you find GitCairn helpful in managing your open-source repositories and local projects, consider buying me a coffee to support continued development!
 
-<div align="center">
-
-<script type="text/javascript" src="https://cdnjs.buymeacoffee.com/1.0.0/button.prod.min.js" data-name="bmc-button" data-slug="mkhairulhan" data-color="#5F7FFF" data-emoji=""  data-font="Lato" data-text="Buy me a coffee" data-outline-color="#000000" data-font-color="#ffffff" data-coffee-color="#FFDD00" ></script>
-
-<br/>
-
-[![Buy Me A Coffee](https://img.shields.io/badge/Buy%20Me%20A%20Coffee-mkhairulhan-yellow.svg?style=for-the-badge&logo=buy-me-a-coffee&logoColor=black)](https://www.buymeacoffee.com/mkhairulhan)
-
-</div>
+<a href="https://buymeacoffee.com/mkhairulhan" target="_blank">
+  <img src="https://cdn.buymeacoffee.com/buttons/v2/default-yellow.png" alt="Buy Me A Coffee" style="height: 60px !important;width: 217px !important;" >
+</a>
