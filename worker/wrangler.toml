@@ -1,0 +1,11 @@
+name = "gitcairn-github-proxy"
+main = "src/index.js"
+compatibility_date = "2024-11-01"
+
+[observability]
+enabled = true
+
+# Optional Environment Variables (uncomment or configure via wrangler secret put)
+# [vars]
+# PROXY_SECRET = "your-custom-secret-key"
+# GITHUB_TOKEN = "ghp_yourPersonalAccessToken"

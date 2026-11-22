@@ -131,14 +131,35 @@ body {
 .markdown-body img {
   max-width: 100%;
   border-radius: 6px;
-  margin: 0.75rem 0;
   cursor: zoom-in;
   transition: transform 0.15s ease, border-color 0.15s ease;
   border: 1px solid transparent;
+  display: inline-block;
+  vertical-align: middle;
+}
+.markdown-body p:has(> img:only-child),
+.markdown-body > img {
+  margin: 0.75rem 0;
+}
+.markdown-body a > img {
+  margin: 0.15rem 0.2rem;
+  display: inline-block;
+  vertical-align: middle;
+}
+.markdown-body p:has(> a > img) {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
 }
 .markdown-body img:hover {
   border-color: #3994BC;
   transform: scale(1.008);
+}
+.table-container {
+  width: 100%;
+  overflow-x: auto;
+  margin-bottom: 1rem;
 }
 .markdown-body table {
   width: 100%;

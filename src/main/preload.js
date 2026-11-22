@@ -15,6 +15,8 @@ contextBridge.exposeInMainWorld('api', {
   deleteRepoToTrash: (repoPath) => ipcRenderer.invoke('delete-repo-to-trash', repoPath),
   openInExplorer: (folderPath) => ipcRenderer.invoke('open-in-explorer', folderPath),
   openInVSCode: (folderPath) => ipcRenderer.invoke('open-in-vscode', folderPath),
+  fetchGitHubStats: (repos) => ipcRenderer.invoke('fetch-github-stats', { repos }),
+  saveAppSettings: (settings) => ipcRenderer.invoke('save-app-settings', settings),
   listDir: (repoPath, relativeSubPath) =>
     ipcRenderer.invoke('files:listDir', { repoPath, relativeSubPath }),
   readFile: (repoPath, relativeFilePath) =>
@@ -45,5 +47,10 @@ contextBridge.exposeInMainWorld('api', {
     const handler = (_, code) => callback(code);
     ipcRenderer.on(channel, handler);
     return () => ipcRenderer.removeListener(channel, handler);
+  },
+  onReposEnriched: (callback) => {
+    const handler = (_, enrichedBatch) => callback(enrichedBatch);
+    ipcRenderer.on('repos:enriched', handler);
+    return () => ipcRenderer.removeListener('repos:enriched', handler);
   },
 });

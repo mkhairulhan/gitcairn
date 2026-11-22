@@ -1,5 +1,5 @@
 // src/renderer/App.jsx — SECTION A (Top Half: Imports, State & Handlers)
-import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
+import React, { useState, useEffect, useMemo, useRef, useCallback, Suspense, lazy } from 'react';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import { marked } from 'marked';
 import DOMPurify from 'dompurify';
@@ -7,6 +7,7 @@ import {
   FolderOpen,
   RefreshCw,
   Star,
+  GitFork,
   Trash2,
   Search,
   ExternalLink,
@@ -30,11 +31,18 @@ import {
   MoreVertical,
   AlertTriangle,
   X,
+  LayoutDashboard,
+  Columns,
+  Settings,
 } from 'lucide-react';
 import FileBrowser from './components/FileBrowser';
 import TerminalDrawer from './components/TerminalDrawer';
 import RepoHistory from './components/RepoHistory';
 import ImageLightbox from './components/ImageLightbox';
+
+// Code-split heavy views (Recharts is ~400kB)
+const DashboardOverview = lazy(() => import('./components/DashboardOverview'));
+const AppSettings = lazy(() => import('./components/AppSettings'));
 import {
   ContextMenu,
   ContextMenuContent,
@@ -69,7 +77,9 @@ import {
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 export default function App() {
+  const [currentView, setCurrentView] = useState("explorer"); // 'overview' | 'explorer' | 'settings'
   const [rootFolder, setRootFolder] = useState("");
+  const [appSettingsData, setAppSettingsData] = useState({});
   const [repos, setRepos] = useState([]);
   const [selectedRepoName, setSelectedRepoName] = useState(null);
   const [readmeHtml, setReadmeHtml] = useState("");
@@ -92,6 +102,7 @@ export default function App() {
   const [terminalDrawerHeight, setTerminalDrawerHeight] = useState(240); // default in px
   const [repoToDelete, setRepoToDelete] = useState(null);
   const [activeAlert, setActiveAlert] = useState(null); // { type: 'error' | 'warn' | 'info', title: string, message: string }
+  const [isFetchingGitHub, setIsFetchingGitHub] = useState(false);
   const isTerminalDraggingRef = useRef(false);
   const terminalStartYRef = useRef(0);
   const terminalStartHeightRef = useRef(0);
@@ -243,15 +254,30 @@ export default function App() {
     }
   };
 
-  // Load initial settings & repos on startup
+  // Load initial settings & repos on startup + listen for non-blocking background enrichment
   useEffect(() => {
-    window.api.getInitialData().then(({ settings, repos: initialRepos }) => {
+    window.api?.getInitialData?.().then(({ settings, repos: initialRepos }) => {
+      setAppSettingsData(settings || {});
       setRootFolder(settings.rootFolder || "");
       setRepos(initialRepos || []);
       if (initialRepos && initialRepos.length > 0) {
         setSelectedRepoName(initialRepos[0].name);
       }
     });
+
+    const cleanupEnrich = window.api?.onReposEnriched?.((enrichedBatch) => {
+      setRepos((prev) => {
+        const map = new Map(enrichedBatch.map((e) => [e.name, e]));
+        return prev.map((r) => {
+          const enrich = map.get(r.name);
+          return enrich ? { ...r, ...enrich } : r;
+        });
+      });
+    });
+
+    return () => {
+      if (typeof cleanupEnrich === 'function') cleanupEnrich();
+    };
   }, []);
 
   const selectedRepo = useMemo(
@@ -269,7 +295,19 @@ export default function App() {
     window.api
       .readReadme(selectedRepo.readmePath, selectedRepo.path)
       .then((md) => Promise.resolve(marked.parse(md || "")))
-      .then((html) => setReadmeHtml(DOMPurify.sanitize(html || "")));
+      .then((html) => {
+        // Inject loading="lazy" decoding="async" into all img tags
+        let processedHtml = (html || "").replace(/<img(?![^>]*loading=)/gi, '<img loading="lazy" decoding="async"');
+        // Wrap tables in responsive overflow wrappers
+        processedHtml = processedHtml.replace(/<table/gi, '<div class="table-container"><table').replace(/<\/table>/gi, '</table></div>');
+        return setReadmeHtml(
+          DOMPurify.sanitize(processedHtml, {
+            ALLOWED_URI_REGEXP: /^(?:(?:(?:f|ht)tps?|mailto|tel|callto|sms|cid|xmpp|matrix|file):|[^a-z]|[a-z+.\-]+(?:[^a-z+.\-:]|$))/i,
+            ADD_TAGS: ['iframe'],
+            ADD_ATTR: ['target', 'loading', 'decoding'],
+          })
+        );
+      });
   }, [selectedRepo]);
 
   // Collect all unique #tags across all repos
@@ -358,9 +396,55 @@ export default function App() {
   };
 
   const handleToggleFavorite = async (repoName, e) => {
-    e.stopPropagation();
-    const res = await window.api.toggleFavorite(repoName);
-    setRepos(res.repos);
+    e?.stopPropagation?.();
+    // Optimistic UI update: instantly update favorite without wait or freeze
+    setRepos((prev) =>
+      prev.map((r) => (r.name === repoName ? { ...r, isFavorite: !r.isFavorite } : r))
+    );
+    try {
+      await window.api?.toggleFavorite(repoName);
+    } catch (err) {
+      console.error("Failed to toggle favorite:", err);
+    }
+  };
+
+  const handleOpenTerminal = (repoPath) => {
+    if (repoPath) {
+      const targetRepo = repos.find((r) => r.path === repoPath);
+      if (targetRepo) setSelectedRepoName(targetRepo.name);
+    }
+    setShowTerminal(true);
+  };
+
+  const handleFetchGitHubStats = async (targetRepos = repos) => {
+    if (isFetchingGitHub || !window.api?.fetchGitHubStats) return;
+    setIsFetchingGitHub(true);
+    const isProxy = Boolean(appSettingsData?.githubProxy?.enabled && appSettingsData?.githubProxy?.endpointUrl);
+    appendLog("info", isProxy ? "Syncing metrics via Cloudflare Edge Worker..." : "Syncing metrics via GitHub API...");
+    try {
+      const res = await window.api.fetchGitHubStats(targetRepos);
+      if (res && res.repos) {
+        setRepos(res.repos);
+        appendLog("success", `Updated GitHub statistics for ${Object.keys(res.statsMap || {}).length} repositories.`);
+      }
+    } catch (err) {
+      appendLog("warn", `GitHub sync note: ${err?.message || "Rate-limit or network boundary reached."}`);
+    } finally {
+      setIsFetchingGitHub(false);
+    }
+  };
+
+  const handleSaveAppSettings = async (newSettings) => {
+    if (!window.api?.saveAppSettings) return;
+    try {
+      const res = await window.api.saveAppSettings(newSettings);
+      if (res && res.settings) {
+        setAppSettingsData(res.settings);
+        appendLog("success", "Application settings updated.");
+      }
+    } catch (err) {
+      appendLog("error", `Failed to save settings: ${err.message}`);
+    }
   };
 
   const handleCloneRepo = async (e) => {
@@ -551,12 +635,18 @@ export default function App() {
 
   const handleSaveNotesAndTags = async (newTags, newNotes) => {
     if (!selectedRepo) return;
-    const res = await window.api.saveRepoMeta(
-      selectedRepo.name,
-      newTags,
-      newNotes,
+    const repoName = selectedRepo.name;
+    // Optimistic UI update
+    setRepos((prev) =>
+      prev.map((r) =>
+        r.name === repoName ? { ...r, tags: newTags, notes: newNotes } : r
+      )
     );
-    setRepos(res.repos);
+    try {
+      await window.api?.saveRepoMeta?.(repoName, newTags, newNotes);
+    } catch (err) {
+      console.error("Failed to save repo metadata:", err);
+    }
   };
 
   const handleAddTag = (e) => {
@@ -748,6 +838,46 @@ export default function App() {
           <span className="text-[11px] text-muted-foreground bg-background px-2 py-0.5 rounded border border-border">
             {repos.length} Repos
           </span>
+
+          {/* VIEW SWITCHER: Overview Dashboard vs Explorer */}
+          <div className="flex items-center bg-background rounded p-0.5 border border-border ml-2">
+            <button
+              onClick={() => setCurrentView("overview")}
+              title="Global Fleet Dashboard"
+              className={`flex items-center gap-1.5 px-2 py-0.5 rounded text-[11px] font-medium transition ${
+                currentView === "overview"
+                  ? "bg-secondary text-[#48A0C7] shadow-sm font-semibold"
+                  : "text-muted-foreground hover:text-card-foreground"
+              }`}
+            >
+              <LayoutDashboard className="w-3.5 h-3.5" />
+              <span>Overview</span>
+            </button>
+            <button
+              onClick={() => setCurrentView("explorer")}
+              title="Repository Explorer"
+              className={`flex items-center gap-1.5 px-2 py-0.5 rounded text-[11px] font-medium transition ${
+                currentView === "explorer"
+                  ? "bg-secondary text-[#48A0C7] shadow-sm font-semibold"
+                  : "text-muted-foreground hover:text-card-foreground"
+              }`}
+            >
+              <Columns className="w-3.5 h-3.5" />
+              <span>Explorer</span>
+            </button>
+            <button
+              onClick={() => setCurrentView("settings")}
+              title="Application Settings"
+              className={`flex items-center gap-1.5 px-2 py-0.5 rounded text-[11px] font-medium transition ${
+                currentView === "settings"
+                  ? "bg-secondary text-[#48A0C7] shadow-sm font-semibold"
+                  : "text-muted-foreground hover:text-card-foreground"
+              }`}
+            >
+              <Settings className="w-3.5 h-3.5" />
+              <span>Settings</span>
+            </button>
+          </div>
         </div>
 
         {/* Center: Command Center Clone Input (VS Code Style) */}
@@ -850,31 +980,109 @@ export default function App() {
 
       {/* MAIN WORKSPACE: Floating Island Cards with Outer Padding and Gap */}
       <div className="flex-1 flex flex-col p-2 gap-2 overflow-hidden min-h-0 bg-background">
-        <div className="flex flex-1 gap-2 overflow-hidden min-h-0">
+        <Suspense fallback={
+          <div className="flex-1 flex items-center justify-center text-muted-foreground gap-2">
+            <Loader2 className="w-5 h-5 animate-spin" />
+            <span className="text-sm">Loading view...</span>
+          </div>
+        }>
+          {currentView === "settings" ? (
+            <AppSettings
+              settings={appSettingsData}
+              repos={repos}
+              onSaveSettings={handleSaveAppSettings}
+              onRefreshRepos={handleRefreshRootFolder}
+              onFetchGitHubStats={handleFetchGitHubStats}
+              isFetchingGitHub={isFetchingGitHub}
+              onBack={() => setCurrentView("overview")}
+            />
+          ) : currentView === "overview" ? (
+            <DashboardOverview
+              repos={repos}
+              rootFolder={rootFolder}
+              showStarsAndForks={Boolean(appSettingsData?.showStarsAndForks)}
+              onChooseFolder={handleChooseFolder}
+              activeOp={activeOp}
+              batchProgress={batchProgress}
+              onSelectRepo={(repoName) => setSelectedRepoName(repoName)}
+              onNavigateToExplorer={(filterType) => {
+                if (filterType === 'UPDATES') {
+                  setSortBy('needs-pull');
+                  setSelectedTag('ALL');
+                } else if (filterType === 'STARRED') {
+                  setSelectedTag('FAVORITES');
+                } else if (filterType === 'NOTES') {
+                  setSelectedTag('ALL');
+                } else if (filterType && filterType !== 'ALL') {
+                  setSelectedTag(filterType);
+                }
+                setCurrentView('explorer');
+              }}
+              onFilterByTag={(tag) => {
+                setSelectedTag(tag);
+                setCurrentView('explorer');
+              }}
+              onRunBatchCheck={(targets) => runBatchOperation(targets, 'check')}
+              onRunBatchPull={(targets) => runBatchOperation(targets, 'pull')}
+              onOpenFolder={(folderPath) => window.api?.openInExplorer(folderPath)}
+              onOpenCode={(folderPath) => window.api?.openInVSCode(folderPath)}
+              onOpenTerminal={handleOpenTerminal}
+              onToggleStar={handleToggleFavorite}
+              onFetchGitHubStats={handleFetchGitHubStats}
+              isFetchingGitHub={isFetchingGitHub}
+            />
+          ) : (
+            <div className="flex flex-1 gap-2 overflow-hidden min-h-0">
           {/* LEFT SIDEBAR: Rounded Island Panel */}
-          <aside className="w-80 bg-card border border-border rounded-lg flex flex-col shrink-0 overflow-hidden shadow-sm">
+          <aside className="w-80 bg-[#191A1B] border border-[#2A2B2C] rounded-lg flex flex-col shrink-0 overflow-hidden shadow-sm">
             {/* Search & Sort Controls */}
-            <div className="p-3 space-y-2 border-b border-border">
-              <div className="relative">
-                <Search className="w-4 h-4 text-muted-foreground absolute left-2.5 top-2" />
+            <div className="p-3 space-y-2.5 border-b border-[#2A2B2C] bg-[#191A1B]">
+              <div className="relative group">
+                <Search className="w-4 h-4 text-[#8C8C8C] group-focus-within:text-[#48A0C7] transition-colors absolute left-2.5 top-2.5" />
                 <input
                   ref={searchInputRef}
                   type="text"
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "ArrowDown" && filteredRepos.length > 0) {
+                      e.preventDefault();
+                      setSelectedRepoName(filteredRepos[0].name);
+                    }
+                  }}
                   placeholder="Search repos or notes..."
-                  className="w-full bg-background text-xs text-card-foreground pl-8 pr-12 py-1.5 rounded border border-border focus:outline-none focus:border-[#3994BC]"
+                  className="w-full bg-[#121314] text-xs text-[#ededed] pl-8 pr-20 py-1.5 rounded border border-[#2A2B2C] focus:outline-none focus:border-[#3994BC] focus:ring-1 focus:ring-[#3994BC]/30 transition placeholder:text-[#555555]"
                 />
-                <kbd className="absolute right-2 top-2 text-[10px] bg-secondary text-muted-foreground px-1.5 py-0.5 rounded border border-border select-none pointer-events-none">
-                  Ctrl+K
-                </kbd>
+                <div className="absolute right-2 top-1.5 flex items-center gap-1.5">
+                  {searchQuery && (
+                    <span className="text-[10px] font-mono text-[#8C8C8C] bg-[#242526] px-1.5 py-0.5 rounded border border-[#333536]">
+                      {filteredRepos.length}
+                    </span>
+                  )}
+                  {searchQuery && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSearchQuery("");
+                        searchInputRef.current?.focus();
+                      }}
+                      className="text-[#8C8C8C] hover:text-[#ededed] p-0.5 rounded transition"
+                      title="Clear search"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                  <kbd className="text-[10px] font-mono bg-[#242526] text-[#8C8C8C] px-1.5 py-0.5 rounded border border-[#333536] select-none pointer-events-none">
+                    Ctrl+K
+                  </kbd>
+                </div>
               </div>
 
             <div className="flex items-center justify-between gap-2">
               <select
                 value={sortBy}
                 onChange={(e) => setSortBy(e.target.value)}
-                className="bg-background text-xs text-foreground px-2 py-1 rounded border border-border flex-1 focus:outline-none"
+                className="bg-[#121314] text-xs text-[#ededed] px-2 py-1 rounded border border-[#2A2B2C] flex-1 focus:outline-none focus:border-[#3994BC]"
               >
                 <option value="name-asc">Sort: Name (A–Z)</option>
                 <option value="selected-first">Sort: Selected First ☑</option>
@@ -896,7 +1104,7 @@ export default function App() {
                         )
                       }
                       disabled={Boolean(activeOp)}
-                      className="text-[11px] text-[#8C8C8C] hover:text-[#48A0C7] disabled:opacity-50"
+                      className="text-[11px] text-[#8C8C8C] hover:text-[#48A0C7] disabled:opacity-50 transition-colors"
                       title="Select all visible repositories"
                     >
                       Select All
@@ -906,7 +1114,7 @@ export default function App() {
                   <button
                     onClick={() => setCheckedRepos(new Set())}
                     disabled={Boolean(activeOp)}
-                    className="text-[11px] text-[#48A0C7] hover:underline disabled:opacity-50"
+                    className="text-[11px] text-[#48A0C7] hover:underline disabled:opacity-50 transition-colors"
                   >
                     Clear ({checkedRepos.size})
                   </button>
@@ -914,20 +1122,20 @@ export default function App() {
               </div>
             </div>
 
-            {/* Tag Filter Pills */}
+            {/* Tag Filter Pills with horizontal scroll fade indication */}
             {allTags.length > 0 && (
-              <div role="radiogroup" aria-label="Filter repositories by tag" className="flex items-center gap-1 overflow-x-auto pt-1 pb-0.5">
+              <div role="radiogroup" aria-label="Filter repositories by tag" className="flex items-center gap-1.5 overflow-x-auto pt-1 pb-0.5 no-scrollbar">
                 <button
                   role="radio"
                   aria-checked={selectedTag === "ALL"}
                   onClick={() => setSelectedTag("ALL")}
-                  className={`text-[11px] px-2 py-0.5 rounded-full shrink-0 transition ${
+                  className={`text-[11px] px-2 py-0.5 rounded shrink-0 transition font-medium focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#3994BC] ${
                     selectedTag === "ALL"
-                      ? "bg-primary text-primary-foreground"
-                      : "bg-background text-muted-foreground hover:text-card-foreground"
+                      ? "bg-[#297AA0] text-[#ededed]"
+                      : "bg-[#121314] text-[#8C8C8C] hover:text-[#ededed] border border-[#2A2B2C]"
                   }`}
                 >
-                  All
+                  All ({repos.length})
                 </button>
                 {allTags.map((tag) => (
                   <button
@@ -935,10 +1143,10 @@ export default function App() {
                     role="radio"
                     aria-checked={selectedTag === tag}
                     onClick={() => setSelectedTag(tag)}
-                    className={`text-[11px] px-2 py-0.5 rounded-full shrink-0 transition ${
+                    className={`text-[11px] px-2 py-0.5 rounded shrink-0 transition font-medium focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#3994BC] ${
                       selectedTag === tag
-                        ? "bg-primary text-primary-foreground"
-                        : "bg-background text-muted-foreground hover:text-card-foreground"
+                        ? "bg-[#297AA0] text-[#ededed]"
+                        : "bg-[#121314] text-[#8C8C8C] hover:text-[#ededed] border border-[#2A2B2C]"
                     }`}
                   >
                     #{tag}
@@ -989,12 +1197,12 @@ export default function App() {
                         <ContextMenuTrigger asChild>
                           <div
                             onClick={() => setSelectedRepoName(repo.name)}
-                            className={`px-3 py-2.5 flex items-center justify-between gap-2 cursor-pointer transition border-l-2 ${
+                            className={`px-3 py-2.5 flex items-center justify-between gap-2 cursor-pointer transition border-l-2 select-none ${
                               isRunning
                                 ? "bg-[#1E3A47]/40 border-l-[#48A0C7] text-white"
                                 : isSelected
                                   ? "bg-[#242526] border-l-[#3994BC] text-white"
-                                  : "border-l-transparent hover:bg-white/[0.04]"
+                                  : "border-l-transparent text-[#bfbfbf] hover:bg-white/[0.04] hover:text-[#ededed]"
                             }`}
                           >
                             <div className="flex items-center gap-2.5 min-w-0">
@@ -1027,7 +1235,7 @@ export default function App() {
                                     <>
                                       {repo.syncStatus === "update-available" && (
                                         <span
-                                          className="w-2 h-2 rounded-full bg-blue-400 shrink-0"
+                                          className="w-2 h-2 rounded-full bg-[#48A0C7] shrink-0"
                                           title="Update available on GitHub"
                                         />
                                       )}
@@ -1052,11 +1260,26 @@ export default function App() {
                                     {repo.tags.map((t) => (
                                       <span
                                         key={t}
-                                        className="text-[10px] text-[#48A0C7] bg-[#1E3A47]/60 px-1.5 rounded shrink-0"
+                                        className="text-[10px] text-[#48A0C7] bg-[#1E3A47]/60 px-1.5 rounded shrink-0 font-mono"
                                       >
                                         #{t}
                                       </span>
                                     ))}
+                                  </div>
+                                )}
+
+                                {Boolean(appSettingsData?.showStarsAndForks) && (typeof repo.stars === 'number' && repo.stars > 0 || typeof repo.forks === 'number' && repo.forks > 0) && (
+                                  <div className="flex items-center gap-2 mt-0.5 text-[10px] text-[#8C8C8C] font-mono">
+                                    {typeof repo.stars === 'number' && repo.stars > 0 && (
+                                      <span className="text-amber-400 flex items-center gap-0.5">
+                                        ★ {repo.stars}
+                                      </span>
+                                    )}
+                                    {typeof repo.forks === 'number' && repo.forks > 0 && (
+                                      <span className="text-[#48A0C7] flex items-center gap-0.5">
+                                        ⑂ {repo.forks}
+                                      </span>
+                                    )}
                                   </div>
                                 )}
                               </div>
@@ -1064,7 +1287,7 @@ export default function App() {
 
                             <button
                               onClick={(e) => handleToggleFavorite(repo.name, e)}
-                              className="text-[#8C8C8C] hover:text-amber-400 shrink-0"
+                              className="text-[#8C8C8C] hover:text-amber-400 shrink-0 p-0.5 rounded focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-amber-400"
                               title={
                                 repo.isFavorite
                                   ? "Remove from favorites"
@@ -1456,7 +1679,6 @@ export default function App() {
                   />
                 </div>
               )}
-
             </>
           ) : (
             <div className="flex-1 flex items-center justify-center text-zinc-500 text-sm">
@@ -1465,6 +1687,8 @@ export default function App() {
           )}
         </main>
       </div>
+      )}
+      </Suspense>
 
       {/* COLLAPSIBLE & DRAGGABLE SYNC TERMINAL DRAWER (Inside workspace flow with gap) */}
       {showTerminal && (

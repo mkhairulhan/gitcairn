@@ -1,14 +1,38 @@
 // src/main/storageService.js
 const fs = require('fs');
 const path = require('path');
-const { app } = require('electron');
+const os = require('os');
+const electron = require('electron');
 
-const settingsPath = path.join(app.getPath('userData'), 'gitcairn-settings.json');
+function getSettingsPath() {
+  try {
+    if (electron.app && typeof electron.app.getPath === 'function') {
+      return path.join(electron.app.getPath('userData'), 'gitcairn-settings.json');
+    }
+  } catch (e) {
+    // Fallback if accessed outside standard Electron lifecycle
+  }
+  const fallbackDir = process.env.APPDATA || (process.platform === 'darwin' ? path.join(os.homedir(), 'Library', 'Preferences') : path.join(os.homedir(), '.config'));
+  return path.join(fallbackDir, 'gitcairn', 'gitcairn-settings.json');
+}
+
+const settingsPath = getSettingsPath();
+// Ensure settings directory exists
+try {
+  const dir = path.dirname(settingsPath);
+  if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+} catch {}
 
 const defaultSettings = {
   rootFolder: '',
   favorites: [],
   repoMeta: {},
+  showStarsAndForks: false, // Disabled by default for first time users
+  githubProxy: {
+    enabled: false,
+    endpointUrl: '',
+    secretKey: '',
+  },
 };
 
 function loadSettings() {
@@ -22,6 +46,11 @@ function loadSettings() {
     return {
       ...defaultSettings,
       ...parsed,
+      showStarsAndForks: parsed.showStarsAndForks !== undefined ? Boolean(parsed.showStarsAndForks) : false,
+      githubProxy: {
+        ...defaultSettings.githubProxy,
+        ...(parsed.githubProxy || {}),
+      },
       repoMeta: parsed.repoMeta || {},
     };
   } catch (err) {

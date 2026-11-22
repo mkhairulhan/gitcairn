@@ -9,10 +9,25 @@ win-unpacked/
 *.exe
 *.blockmap
 
-# Environment & Credentials
+# Environment, Credentials & Local Secrets
 .env
 .env.local
 .env.*.local
+*.pem
+*.key
+*.cert
+*.pfx
+*.p12
+*.token
+*.secret
+*credentials*
+wrangler.env*
+.dev.vars
+
+# Local Scratch & Temporary Workspace
+.scratch/
+tmp/
+temp/
 
 # Operating System Files
 Thumbs.db

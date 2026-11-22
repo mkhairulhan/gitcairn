@@ -11,7 +11,7 @@ const {
   clearRepoHistory,
   getRepoSyncHistory,
 } = require('./storageService');
-const { scanRootFolder } = require('./folderScanner');
+const { scanRootFolder, enrichReposInBackground } = require('./folderScanner');
 const readmeReader = require('./readmeReader');
 const {
   safePullRepo,
@@ -20,6 +20,7 @@ const {
   getGitCommitHistory,
 } = require('./gitService');
 const { listDirectory, readFileContent } = require('./fileTreeService');
+const { fetchGitHubRepoStats, fetchBatchGitHubStats, parseGitHubOwnerRepo } = require('./githubStatsService');
 
 const readAndPrepareReadme =
   readmeReader.readAndPrepareReadme || readmeReader.readReadmeContent;
@@ -76,12 +77,34 @@ function createWindow() {
 }
 
 app.whenReady().then(() => {
-  // 1. Load saved settings & initial repository list
+  // 1. Load saved settings & initial repository list (instant scan + non-blocking background enrichment)
   ipcMain.handle('get-initial-data', async () => {
     const settings = loadSettings();
     const repos = settings.rootFolder
       ? await scanRootFolder(settings.rootFolder, settings.repoMeta)
       : [];
+
+    // Trigger non-blocking async background enrichment for commit counts & file sizes
+    if (repos.length > 0) {
+      setTimeout(() => {
+        enrichReposInBackground(repos, (enrichedBatch) => {
+          if (!mainWindow || mainWindow.isDestroyed()) return;
+          // Persist enriched attributes back to settings cache
+          enrichedBatch.forEach((item) => {
+            updateRepoMeta(item.name, {
+              branch: item.branch,
+              commitCount: item.commitCount,
+              lastCommit: item.lastCommit,
+              fileCount: item.fileCount,
+              totalBytes: item.totalBytes,
+              primaryLanguage: item.primaryLanguage,
+            });
+          });
+          mainWindow.webContents.send('repos:enriched', enrichedBatch);
+        }).catch((err) => console.error('Background enrichment error:', err));
+      }, 100);
+    }
+
     return { settings, repos };
   });
 
@@ -98,6 +121,27 @@ app.whenReady().then(() => {
     saveSettings(settings);
 
     const repos = await scanRootFolder(settings.rootFolder, settings.repoMeta);
+
+    // Trigger non-blocking async background enrichment
+    if (repos.length > 0) {
+      setTimeout(() => {
+        enrichReposInBackground(repos, (enrichedBatch) => {
+          if (!mainWindow || mainWindow.isDestroyed()) return;
+          enrichedBatch.forEach((item) => {
+            updateRepoMeta(item.name, {
+              branch: item.branch,
+              commitCount: item.commitCount,
+              lastCommit: item.lastCommit,
+              fileCount: item.fileCount,
+              totalBytes: item.totalBytes,
+              primaryLanguage: item.primaryLanguage,
+            });
+          });
+          mainWindow.webContents.send('repos:enriched', enrichedBatch);
+        }).catch((err) => console.error('Background enrichment error:', err));
+      }, 100);
+    }
+
     return { settings, repos };
   });
 
@@ -106,20 +150,19 @@ app.whenReady().then(() => {
     return readAndPrepareReadme(readmePath, repoPath);
   });
 
-  // 4. Toggle Star / Favorite
+  // 4. Toggle Star / Favorite (Instant in-memory metadata update without full disk re-scan)
   ipcMain.handle('toggle-favorite', async (_, repoName) => {
     const settings = loadSettings();
     const current = settings.repoMeta[repoName]?.isFavorite || false;
-    const updatedSettings = updateRepoMeta(repoName, { isFavorite: !current });
-    const repos = await scanRootFolder(updatedSettings.rootFolder, updatedSettings.repoMeta);
-    return { repos };
+    const isFavorite = !current;
+    updateRepoMeta(repoName, { isFavorite });
+    return { repoName, isFavorite };
   });
 
-  // 5. Save Tags & Personal Notes
+  // 5. Save Tags & Personal Notes (Instant update without full disk re-scan)
   ipcMain.handle('save-repo-meta', async (_, { repoName, tags, notes }) => {
-    const updatedSettings = updateRepoMeta(repoName, { tags, notes });
-    const repos = await scanRootFolder(updatedSettings.rootFolder, updatedSettings.repoMeta);
-    return { repos };
+    updateRepoMeta(repoName, { tags, notes });
+    return { repoName, tags, notes };
   });
 
   // 6. Safe Pull Single Repo + Record Sync History Event
@@ -223,6 +266,31 @@ app.whenReady().then(() => {
     execFile('code.cmd', [folderPath], (err) => {
       if (err) exec(`code "${folderPath}"`);
     });
+  });
+
+  // 10b. Fetch GitHub Live Stats (Stars, Forks, Open Issues, Language)
+  ipcMain.handle('fetch-github-stats', async (_, { repos = [] }) => {
+    let settings = loadSettings();
+    const proxyConfig = settings.githubProxy || null;
+
+    const statsMap = await fetchBatchGitHubStats(repos, proxyConfig);
+    // Persist into settings repoMeta so subsequent scans stay fast and offline-ready
+    for (const [repoName, stats] of Object.entries(statsMap)) {
+      settings = updateRepoMeta(repoName, {
+        stars: stats.stars,
+        forks: stats.forks,
+        openIssues: stats.openIssues,
+        gitHubStats: stats,
+      });
+    }
+    const updatedRepos = await scanRootFolder(settings.rootFolder, settings.repoMeta);
+    return { ok: true, statsMap, repos: updatedRepos };
+  });
+
+  // 10c. Save General / Proxy App Settings
+  ipcMain.handle('save-app-settings', async (_, newSettings) => {
+    const updated = saveSettings(newSettings);
+    return { ok: true, settings: updated };
   });
 
   // 11. Read-Only File Browser & Code Peek
